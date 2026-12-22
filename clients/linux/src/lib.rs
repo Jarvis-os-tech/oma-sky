@@ -32,6 +32,7 @@ pub mod ax;
 pub mod display;
 pub mod input;
 pub mod keysyms;
+pub mod launch;
 pub mod monitor;
 pub mod pixels;
 pub mod portal;
@@ -276,7 +277,7 @@ mod linux {
                 };
                 let capture = x11::X11Capture::new(x, target)?;
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(x11::XTestInput::new(x11::X11::connect()?)?)
+                    Box::new(input::WithLauncher(x11::XTestInput::new(x11::X11::connect()?)?))
                 } else {
                     Box::new(input::ElementsOnly)
                 };
@@ -308,7 +309,7 @@ mod linux {
                 let session = std::rc::Rc::new(session);
                 let capture = portal_dbus::PortalCapture::new(session.clone(), frames, target);
                 let input: Box<dyn Input> = if mode == Mode::Drive {
-                    Box::new(portal_dbus::RemoteInput::new(session))
+                    Box::new(input::WithLauncher(portal_dbus::RemoteInput::new(session)))
                 } else {
                     Box::new(input::ElementsOnly)
                 };

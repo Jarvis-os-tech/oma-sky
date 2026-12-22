@@ -81,6 +81,11 @@ pub trait Input {
     fn let_go(&mut self) -> Result<Vec<String>, String> {
         self.release_all()
     }
+    /// Open an app, folder, or URL (`open "..."`). Defaults to unsupported so
+    /// fakes and platforms without a launcher keep refusing cleanly.
+    fn open(&mut self, _target: &str) -> Result<&'static str, String> {
+        Err("bad_command: this client cannot open apps or folders yet".into())
+    }
 }
 
 /// Every OS seam a client needs, boxed so the session is OS-neutral.

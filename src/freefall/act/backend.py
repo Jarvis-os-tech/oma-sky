@@ -12,9 +12,14 @@ def live_backend():
         from .windows import WindowsBackend
 
         return WindowsBackend()
-    from .quartz import QuartzBackend
+    if sys.platform == "darwin":
+        from .quartz import QuartzBackend
 
-    return QuartzBackend()
+        return QuartzBackend()
+    raise RuntimeError(
+        "Direct Python --live input is not supported on Linux; use the freefall-linux Rust client "
+        "(with `freefall serve`) or run with --dry-run."
+    )
 
 
 def make_input_backend(live: bool):

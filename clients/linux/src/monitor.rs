@@ -77,6 +77,36 @@ pub fn bound_trigger(shortcuts: &[(String, String)]) -> Result<String, String> {
         .ok_or_else(|| "the compositor bound no keys to the stop shortcut".into())
 }
 
+/// Opt-in for compositors whose GlobalShortcuts portal returns an empty
+/// `trigger_description` even when the user bound the shortcut in config
+/// (notably `xdg-desktop-portal-hyprland`). Stays off by default so backends
+/// like GNOME/KDE still fail closed on unconfirmed bindings.
+pub const ALLOW_EMPTY_TRIGGER_ENV: &str = "FREEFALL_ALLOW_EMPTY_SHORTCUT_TRIGGER";
+
+pub fn allow_empty_shortcut_trigger(env: Option<String>) -> bool {
+    matches!(
+        env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Validate `BindShortcuts` output. Returns `Ok(Some(trigger))` when the
+/// compositor reported keys, or `Ok(None)` when `allow_empty` is true and the
+/// `STOP_SHORTCUT_ID` entry was registered with an empty `trigger_description`.
+pub fn bound_trigger_with_manual(shortcuts: &[(String, String)], allow_empty: bool) -> Result<Option<String>, String> {
+    if !allow_empty {
+        return bound_trigger(shortcuts).map(Some);
+    }
+    if let Some((_, trigger)) = shortcuts.iter().find(|(id, _)| id == STOP_SHORTCUT_ID) {
+        let trimmed = trigger.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        return Ok(Some(trimmed.to_string()));
+    }
+    Err("the compositor did not register the stop shortcut".into())
+}
+
 /// The app id Freefall registers with the portal before binding the stop
 /// shortcut (public #906): GNOME refuses BindShortcuts from an unregistered
 /// host app with "An app id is required". The portal accepts an id only when
@@ -95,10 +125,17 @@ pub fn app_id(env: Option<String>) -> String {
 /// binding then fails does the registration error matter, so it is added
 /// to the bind error instead of stopping the monitor on its own.
 pub fn bind_error(err: String, app_id: &str, registered: &Result<(), String>) -> String {
+    let mut out = err;
+    if out.contains("bound no keys") {
+        out = format!(
+            "{out} (on Hyprland/Omarchy, bind global {app_id}:{STOP_SHORTCUT_ID} in your compositor config \
+             and set {ALLOW_EMPTY_TRIGGER_ENV}=1)"
+        );
+    }
     match registered {
-        Ok(()) => err,
+        Ok(()) => out,
         Err(why) => format!(
-            "{err}; registering the portal app id {app_id:?} failed ({why}): install {app_id}.desktop \
+            "{out}; registering the portal app id {app_id:?} failed ({why}): install {app_id}.desktop \
              or set FREEFALL_APP_ID to the id of an installed .desktop file"
         ),
     }
@@ -280,5 +317,31 @@ mod tests {
         assert!(bound_trigger(&[s(STOP_SHORTCUT_ID, "  ")]).is_err());
         assert!(bound_trigger(&[s("other", "Ctrl+Q")]).is_err());
         assert!(bound_trigger(&[]).is_err());
+    }
+
+    #[test]
+    fn manual_bind_opt_in_accepts_empty_trigger_only_when_enabled() {
+        let s = |id: &str, t: &str| (id.to_string(), t.to_string());
+        assert!(!allow_empty_shortcut_trigger(None));
+        assert!(!allow_empty_shortcut_trigger(Some("0".into())));
+        assert!(allow_empty_shortcut_trigger(Some("1".into())));
+        assert!(allow_empty_shortcut_trigger(Some(" TRUE ".into())));
+
+        assert!(bound_trigger_with_manual(&[s(STOP_SHORTCUT_ID, "")], false).is_err());
+        assert_eq!(bound_trigger_with_manual(&[s(STOP_SHORTCUT_ID, "")], true), Ok(None));
+        assert_eq!(
+            bound_trigger_with_manual(&[s(STOP_SHORTCUT_ID, "Super+Escape")], true),
+            Ok(Some("Super+Escape".into()))
+        );
+        assert!(bound_trigger_with_manual(&[s("other", "")], true).is_err());
+        assert!(bound_trigger_with_manual(&[], true).is_err());
+
+        let msg = bind_error(
+            "the compositor bound no keys to the stop shortcut".into(),
+            DEFAULT_APP_ID,
+            &Ok(()),
+        );
+        assert!(msg.contains(ALLOW_EMPTY_TRIGGER_ENV), "{msg}");
+        assert!(msg.contains("Hyprland/Omarchy"), "{msg}");
     }
 }

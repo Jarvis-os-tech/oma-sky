@@ -99,6 +99,39 @@ impl Input for ElementsOnly {
             Mode::DryRun | Mode::Guide => Err("bad_command: this mode posts nothing".into()),
         }
     }
+    fn open(&mut self, target: &str) -> Result<&'static str, String> {
+        crate::launch::open_target(target)
+    }
+}
+
+/// Wraps any Linux `Input` backend with the safe shell-free `open "..."`
+/// launcher (`xdg-open` / `gtk-launch` / exact `$PATH` lookup).
+pub struct WithLauncher<I: Input>(pub I);
+
+impl<I: Input> Input for WithLauncher<I> {
+    fn name(&self) -> &'static str {
+        self.0.name()
+    }
+    fn post(
+        &mut self,
+        events: &[PlannedEvent],
+        mode: Mode,
+        target: Option<TargetBinding>,
+    ) -> Result<&'static str, String> {
+        self.0.post(events, mode, target)
+    }
+    fn held(&self) -> Vec<String> {
+        self.0.held()
+    }
+    fn release_all(&mut self) -> Result<Vec<String>, String> {
+        self.0.release_all()
+    }
+    fn let_go(&mut self) -> Result<Vec<String>, String> {
+        self.0.let_go()
+    }
+    fn open(&mut self, target: &str) -> Result<&'static str, String> {
+        crate::launch::open_target(target)
+    }
 }
 
 #[cfg(test)]

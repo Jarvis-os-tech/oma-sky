@@ -24,11 +24,156 @@ pub const DEVICE_KEYBOARD: u32 = 1;
 pub const DEVICE_POINTER: u32 = 2;
 /// ScreenCast cursor mode: drawn into the frames (so the model sees it).
 pub const CURSOR_EMBEDDED: u32 = 2;
+/// ScreenCast persist modes: 2 lets the compositor return a `restore_token`
+/// so subsequent sessions skip the picker dialog.
+pub const PERSIST_NONE: u32 = 0;
+pub const PERSIST_APPLICATION: u32 = 1;
+pub const PERSIST_PERSISTENT: u32 = 2;
+/// Set to `1`/`true`/`yes` to drop any saved ScreenCast restore token and
+/// force the compositor's picker dialog again.
+pub const PORTAL_RESET_ENV: &str = "FREEFALL_PORTAL_RESET";
+/// Optional override for the restore-token file path (tests / custom configs).
+pub const PORTAL_RESTORE_PATH_ENV: &str = "FREEFALL_PORTAL_RESTORE_PATH";
 /// How long a started stream may take to deliver its first frame.
 pub const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn source_type(private: bool) -> u32 {
     if private { SOURCE_WINDOW } else { SOURCE_MONITOR }
+}
+
+pub fn restore_slot(private: bool, remote: bool) -> &'static str {
+    match (private, remote) {
+        (false, false) => "monitor",
+        (true, false) => "window",
+        (false, true) => "monitor_remote",
+        (true, true) => "window_remote",
+    }
+}
+
+pub fn reset_requested(env: Option<String>) -> bool {
+    matches!(
+        env.as_deref().map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+/// Default location for ScreenCast restore tokens (`~/.freefall/portal-restore.kv`),
+/// matching `consent.rs` home lookup.
+pub fn default_restore_path() -> Option<std::path::PathBuf> {
+    if let Some(custom) = std::env::var_os(PORTAL_RESTORE_PATH_ENV).filter(|s| !s.is_empty()) {
+        return Some(std::path::PathBuf::from(custom));
+    }
+    let home = std::env::var_os("HOME")
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|s| !s.is_empty()))?;
+    Some(
+        std::path::PathBuf::from(home)
+            .join(".freefall")
+            .join("portal-restore.kv"),
+    )
+}
+
+fn parse_restore_map(text: &str) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let k = k.trim();
+        let v = v.trim();
+        if !k.is_empty() && !v.is_empty() && !v.contains(['\r', '\n']) {
+            map.insert(k.to_string(), v.to_string());
+        }
+    }
+    map
+}
+
+pub fn load_restore_token(path: &std::path::Path, slot: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    parse_restore_map(&text).remove(slot)
+}
+
+pub fn save_restore_token(path: &std::path::Path, slot: &str, token: &str) -> Result<(), String> {
+    let token = token.trim();
+    if token.is_empty() || token.contains(['\r', '\n']) {
+        return Err("portal: invalid restore token".into());
+    }
+    let mut map = std::fs::read_to_string(path)
+        .map(|s| parse_restore_map(&s))
+        .unwrap_or_default();
+    map.insert(slot.to_string(), token.to_string());
+    write_restore_map(path, &map)
+}
+
+pub fn clear_restore_token(path: &std::path::Path, slot: &str) -> Result<(), String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let mut map = parse_restore_map(&text);
+    if map.remove(slot).is_some() {
+        write_restore_map(path, &map)?;
+    }
+    Ok(())
+}
+
+fn write_restore_map(path: &std::path::Path, map: &std::collections::BTreeMap<String, String>) -> Result<(), String> {
+    use std::io::Write;
+    let dir = match path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        Some(d) => d,
+        None => std::path::Path::new("."),
+    };
+    if dir != std::path::Path::new(".") {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .map_err(|err| format!("portal restore dir: {err}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let mut content = String::new();
+    for (k, v) in map {
+        content.push_str(k);
+        content.push('=');
+        content.push_str(v);
+        content.push('\n');
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("portal restore path has no file name")?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = dir.join(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&tmp_path)
+        .map_err(|err| format!("portal restore temp file: {err}"))?;
+    let write_res = file.write_all(content.as_bytes()).and_then(|_| file.sync_all());
+    drop(file);
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("portal restore write: {err}"));
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("portal restore rename: {err}"));
+    }
+    Ok(())
 }
 
 /// The Request object a portal call will answer on: the sender's unique
@@ -418,5 +563,40 @@ mod tests {
                 on_screen: true
             }]
         );
+    }
+
+    #[test]
+    fn restore_tokens_round_trip_per_slot_and_reject_newlines() {
+        let dir = std::env::temp_dir().join(format!("freefall-portal-restore-{}", std::process::id()));
+        let path = dir.join("portal-restore.kv");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(restore_slot(false, false), "monitor");
+        assert_eq!(restore_slot(true, false), "window");
+        assert_eq!(restore_slot(false, true), "monitor_remote");
+        assert_eq!(restore_slot(true, true), "window_remote");
+        assert!(!reset_requested(None));
+        assert!(reset_requested(Some("1".into())));
+        assert!(reset_requested(Some("yes".into())));
+
+        assert_eq!(load_restore_token(&path, "monitor"), None);
+        save_restore_token(&path, "monitor", "tok-mon-1").unwrap();
+        save_restore_token(&path, "window", "tok-win-2").unwrap();
+        assert_eq!(load_restore_token(&path, "monitor").as_deref(), Some("tok-mon-1"));
+        assert_eq!(load_restore_token(&path, "window").as_deref(), Some("tok-win-2"));
+        assert!(save_restore_token(&path, "monitor", "bad\ntoken").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(file_mode, 0o600);
+        }
+
+        clear_restore_token(&path, "monitor").unwrap();
+        assert_eq!(load_restore_token(&path, "monitor"), None);
+        assert_eq!(load_restore_token(&path, "window").as_deref(), Some("tok-win-2"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

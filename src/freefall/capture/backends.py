@@ -140,11 +140,21 @@ class MSSBackend:
 
 def make_backend(prefer: str = "auto", exclude_bundle_ids: list[str] | None = None):
     errors = []
-    if sys.platform == "win32":
+    if sys.platform != "darwin":
         if exclude_bundle_ids:
-            raise CaptureError("--exclude-app requires macOS. Windows captures the entire selected display.")
+            raise CaptureError(
+                "--exclude-app requires macOS. On Linux use the Freefall Linux client with --private for single-window capture."
+            )
         if prefer in ("sck", "screencapturekit"):
-            raise CaptureError("sck is macOS-only; use --capture-backend mss on Windows")
+            raise CaptureError("sck is macOS-only; use --capture-backend mss on this platform")
+        if sys.platform.startswith("linux"):
+            import os
+
+            if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("DISPLAY"):
+                raise CaptureError(
+                    "mss captures X11 only; on pure Wayland use the freefall-linux Rust client "
+                    "(ScreenCast portal + PipeWire)."
+                )
         if prefer == "auto":
             prefer = "mss"
     if prefer in ("auto", "sck", "screencapturekit"):
